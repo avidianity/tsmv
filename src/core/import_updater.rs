@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::core::alias::PathAliasConfig;
-use crate::core::import_path::{calculate_relative_path, normalize_path};
 use crate::core::import_ast::rewrite_imports;
+use crate::core::import_path::{calculate_relative_path, normalize_path, relative_specifier};
 
 /// Configuration for the AST-based import updater.
 pub struct ImportUpdaterConfig {
@@ -23,6 +23,70 @@ pub struct ImportUpdaterConfig {
 enum SpecifierForm {
     Relative,
     Alias,
+}
+
+/// How a specifier names the file it resolves to, so a rewrite keeps the same
+/// spelling. A project on `nodenext` that writes `./a.ts` or `./a.js` breaks if
+/// the extension is dropped, and one that writes `./a` should not gain one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecifierSuffix {
+    /// The specifier names the file exactly, extension included (`./a.ts`).
+    Exact,
+    /// The resolver supplies the extension or `/index` file (`./a`, `./dir`).
+    Implied,
+    /// The specifier names a TypeScript source by the JavaScript extension it
+    /// compiles to (`./a.js` for `a.ts`); holds the extension as written.
+    Emitted(&'static str),
+}
+
+/// JavaScript extensions that TypeScript maps back to its own source files,
+/// with the source extensions each one may stand for.
+const EMITTED_EXTENSIONS: &[(&str, &[&str])] = &[
+    ("js", &["ts", "tsx"]),
+    ("jsx", &["tsx"]),
+    ("mjs", &["mts"]),
+    ("cjs", &["cts"]),
+];
+
+/// Find the source file an already-resolved specifier path names, the way the
+/// TypeScript resolver would.
+///
+/// A file counts as present when it is on disk or is the old path of a moved
+/// file, because moved files are no longer at their old location.
+fn resolve_target(
+    path: &Path,
+    extensions: &[String],
+    moved_files: &HashMap<PathBuf, PathBuf>,
+) -> Option<(PathBuf, SpecifierSuffix)> {
+    let present = |candidate: &Path| moved_files.contains_key(candidate) || candidate.is_file();
+
+    if present(path) {
+        return Some((path.to_path_buf(), SpecifierSuffix::Exact));
+    }
+    for ext in extensions {
+        let candidate = PathBuf::from(format!("{}.{ext}", path.display()));
+        if present(&candidate) {
+            return Some((candidate, SpecifierSuffix::Implied));
+        }
+    }
+    if let Some(written) = path.extension().and_then(|e| e.to_str()) {
+        let sources = EMITTED_EXTENSIONS.iter().find(|(js, _)| *js == written);
+        if let Some((js, source_exts)) = sources {
+            for source_ext in *source_exts {
+                let candidate = path.with_extension(source_ext);
+                if present(&candidate) {
+                    return Some((candidate, SpecifierSuffix::Emitted(js)));
+                }
+            }
+        }
+    }
+    for ext in extensions {
+        let candidate = path.join(format!("index.{ext}"));
+        if present(&candidate) {
+            return Some((candidate, SpecifierSuffix::Implied));
+        }
+    }
+    None
 }
 
 /// Resolve a module specifier to the absolute path it points at.
@@ -53,6 +117,7 @@ fn resolve_specifier(
 fn render_specifier(
     target: &Path,
     form: SpecifierForm,
+    suffix: SpecifierSuffix,
     from_dir: &Path,
     aliases: &PathAliasConfig,
 ) -> String {
@@ -61,7 +126,11 @@ fn render_specifier(
             return alias;
         }
     }
-    calculate_relative_path(from_dir, target)
+    match suffix {
+        SpecifierSuffix::Implied => calculate_relative_path(from_dir, target),
+        SpecifierSuffix::Exact => relative_specifier(from_dir, target),
+        SpecifierSuffix::Emitted(js) => relative_specifier(from_dir, &target.with_extension(js)),
+    }
 }
 
 /// Update imports in all TypeScript files within a project directory
@@ -126,12 +195,15 @@ fn update_imports_in_file(
 
     let (content, modified) = rewrite_imports(&original_content, |import_path, _kind| {
         let (resolved, form) = resolve_specifier(import_path, file_dir, &config.aliases)?;
-        for (old_path, new_path) in moved_files {
-            if resolved_matches_file(&resolved, old_path, &config.extensions) {
-                return Some(render_specifier(new_path, form, file_dir, &config.aliases));
-            }
-        }
-        None
+        let (target, suffix) = resolve_target(&resolved, &config.extensions, moved_files)?;
+        let new_path = moved_files.get(&target)?;
+        Some(render_specifier(
+            new_path,
+            form,
+            suffix,
+            file_dir,
+            &config.aliases,
+        ))
     });
 
     if modified {
@@ -169,21 +241,38 @@ fn recalculate_own_imports(
     let (content, modified) = rewrite_imports(&file_content, |import_path, _kind| {
         // Resolve the import as it was written, from the ORIGINAL location.
         let (resolved, form) = resolve_specifier(import_path, old_dir, &config.aliases)?;
-        let resolved = resolve_to_existing_file(&resolved, &config.extensions);
-        let moved_to = moved_files.get(&resolved);
+        let found = resolve_target(&resolved, &config.extensions, moved_files);
 
         match form {
             // Location-independent: untouched unless its target moved.
-            SpecifierForm::Alias => Some(render_specifier(
-                moved_to?,
-                form,
-                new_dir,
-                &config.aliases,
-            )),
+            SpecifierForm::Alias => {
+                let (target, suffix) = found?;
+                let moved_to = moved_files.get(&target)?;
+                Some(render_specifier(
+                    moved_to,
+                    form,
+                    suffix,
+                    new_dir,
+                    &config.aliases,
+                ))
+            }
             // Relative to the file, so recompute whether or not the target moved.
+            // A target that resolves to nothing keeps its spelling and is only
+            // re-anchored at the new location.
             SpecifierForm::Relative => {
-                let target = moved_to.cloned().unwrap_or(resolved);
-                Some(render_specifier(&target, form, new_dir, &config.aliases))
+                let (target, suffix) = match found {
+                    Some((target, suffix)) => {
+                        (moved_files.get(&target).cloned().unwrap_or(target), suffix)
+                    }
+                    None => (resolved, SpecifierSuffix::Exact),
+                };
+                Some(render_specifier(
+                    &target,
+                    form,
+                    suffix,
+                    new_dir,
+                    &config.aliases,
+                ))
             }
         }
     });
@@ -199,64 +288,6 @@ fn recalculate_own_imports(
     }
 
     Ok(modified)
-}
-
-/// Resolve a path to an existing file by trying the configured extensions and
-/// index files. Falls back to `<path>.<first-ext>` (or `.ts`) so a target that was
-/// already moved off disk still maps to a key present in the move mapping.
-fn resolve_to_existing_file(path: &Path, extensions: &[String]) -> PathBuf {
-    if path.exists() {
-        return path.to_path_buf();
-    }
-    for ext in extensions {
-        let with_ext = PathBuf::from(format!("{}.{ext}", path.display()));
-        if with_ext.exists() {
-            return with_ext;
-        }
-    }
-    for ext in extensions {
-        let index = path.join(format!("index.{ext}"));
-        if index.exists() {
-            return index;
-        }
-    }
-    // Fallback: assume first configured extension (or .ts)
-    let fallback_ext = extensions.first().map(|s| s.as_str()).unwrap_or("ts");
-    PathBuf::from(format!("{}.{fallback_ext}", path.display()))
-}
-
-/// Check whether an already-resolved import target refers to `target_file`.
-///
-/// Import specifiers normally carry no extension, so this also tries the
-/// configured extensions and the `dir` -> `dir/index.ext` form.
-fn resolved_matches_file(resolved: &Path, target_file: &Path, extensions: &[String]) -> bool {
-    if resolved == target_file {
-        return true;
-    }
-
-    let resolved_str = resolved.to_string_lossy();
-    let target_str = target_file.to_string_lossy();
-
-    for ext in extensions {
-        if format!("{resolved_str}.{ext}") == target_str {
-            return true;
-        }
-    }
-
-    // import './dir' resolving to './dir/index.{ext}'
-    if let Some(file_name) = target_file.file_name() {
-        let file_name = file_name.to_string_lossy();
-        for ext in extensions {
-            if file_name == format!("index.{ext}") {
-                let parent = target_file.parent().unwrap_or(Path::new("."));
-                if parent == resolved {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
 }
 
 /// Recursively find all source files matching the configured extensions.
