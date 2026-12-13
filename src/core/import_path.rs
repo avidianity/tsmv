@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 /// Returns a path suitable for use in an import statement
 /// (no extension, starts with ./ or ../).
 pub fn calculate_relative_path(from_dir: &Path, to_file: &Path) -> String {
-    let rel = pathdiff::diff_paths(to_file, from_dir).unwrap_or_else(|| to_file.to_path_buf());
-
-    let mut rel_str = rel.to_string_lossy().replace('\\', "/");
+    let mut rel_str = relative_file_path(from_dir, to_file);
 
     // Strip extension for TypeScript imports
     let ext_to_strip = [".ts", ".tsx", ".js", ".jsx"];
@@ -22,12 +20,29 @@ pub fn calculate_relative_path(from_dir: &Path, to_file: &Path) -> String {
         rel_str = rel_str[..rel_str.len() - "/index".len()].to_string();
     }
 
-    // Ensure starts with ./ or ../
-    if !rel_str.starts_with('.') {
-        rel_str = format!("./{rel_str}");
-    }
+    with_dot_prefix(rel_str)
+}
 
-    rel_str
+/// Calculate a relative import path from a directory to a file, keeping the
+/// file name exactly as it is (extension and `index` included).
+/// The result always starts with `./` or `../`.
+pub fn relative_specifier(from_dir: &Path, to_file: &Path) -> String {
+    with_dot_prefix(relative_file_path(from_dir, to_file))
+}
+
+/// Relative path from a directory to a file, with forward slashes.
+fn relative_file_path(from_dir: &Path, to_file: &Path) -> String {
+    let rel = pathdiff::diff_paths(to_file, from_dir).unwrap_or_else(|| to_file.to_path_buf());
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Ensure a relative path starts with `./` or `../`, as import specifiers must.
+fn with_dot_prefix(rel_str: String) -> String {
+    if rel_str.starts_with('.') {
+        rel_str
+    } else {
+        format!("./{rel_str}")
+    }
 }
 
 /// Resolve a relative import to an absolute file path.
